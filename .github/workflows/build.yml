@@ -1,0 +1,33 @@
+name: build-terminus
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode
+        run: xcodebuild -version
+
+      - name: Build (unsigned)
+        run: |
+          xcodebuild -project Terminus.xcodeproj -target Terminus -configuration Release \
+            -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Terminus.app Payload/
+          zip -r Terminus.ipa Payload
+          ls -la Terminus.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: terminus-ipa
+          path: Terminus.ipa
