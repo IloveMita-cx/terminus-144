@@ -1,4 +1,4 @@
-name: build-terminus
+﻿name: build-terminus
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -31,3 +31,4 @@ jobs:
         with:
           name: terminus-ipa
           path: Terminus.ipa
+
