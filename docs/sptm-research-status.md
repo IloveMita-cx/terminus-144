@@ -209,3 +209,50 @@ if (level != start && (tte & 0xc) != 0xc && (type >= 0x300))  panic
 - Vladekbrov/tvos273-root（vnode link-lock / CVE-2026-132409）：https://github.com/Vladekbrov/tvos273-root
 - Apple iOS 27.3 security：https://support.apple.com/zh-cn/150141
 - Linux Apple DART 驱动（DAPF 佐证）：`D:\ios-vuln-lab\tools\apple-dart.c`
+
+## 23:35 补充：pmap_ro_zone 那两处改动的精确范围 + 27.3 新字符串
+- pmap_ro_zone_memcpy_internal (27.2 0xfffffff00a3a0a14 380条 → 27.3 0xfffffff00a3d3808 364条)：全函数 mnemonic diff **只有一处**——把旧 helper (0xfffffff00aa6320c, 带出参) 换成新 helper (0xfffffff00a3dbf90, w1=0x100)，其余逻辑相同
+- pmap_ro_zone_atomic_op_internal (0xfffffff00a3a0ccc 944条 → 0xfffffff00a3d3ab0 928条)：同样只有 helper 替换
+- 新/旧 helper 的调用者数量：27.2 旧 146 处、27.3 新 127 处 → 是一个被广泛使用的通用查找函数（不是专门给 ro_zone 用的），参数多了 w1 标志位
+- 27.3 kernelcache 新出现字符串（27.2 没有）：pmap_check_uat_wimg_change、pmap_fast_faults、pmap_force_fast_faults、pmap_spurious_fast_faults、REASON_PMAP_MEMORY、REASON_RO_ZONE、_p_sptm_retype、大量 ANE/AVE DART 日志串
+- 未能把这些和 CVE-2026-113926 对上
+
+## 23:45 新参考：HiItsMe2117/ios26-kernel-research（A18 / iOS 26.6.1）
+- 该研究（iPhone 16 Plus / A18 / 26.6.1）结论：
+  - PAC 的 per-thread 密钥派生：set_process_dependent_keys_and_sync_context 里 B-key = op_pid, rop_pid+1, rop_pid+2, rop_pid+3（thread+0x1C0 附近），直接 MSR 写入；A-key 用 Apple KernelKey 寄存器、由 jop_pid(thread+0x1C8) 同样 +1；标准 APIA/APDA 由 SPTM 在 boot 设置、EL1 不可写
+  - 注意 Apple 用的不是 QARMA 而是自定义 PAC cipher → 拿到 key 也未必能离线伪造签名
+  - “SPTM 设备上几乎所有 post-exploitation 路径都是死的，只剩 data-only”：凭据 RO、sandbox kext 无 writable __DATA、pipe buffer PAC-signed、IPC ports PAC+zone_require、cs 在 locked 的 __DATA_CONST、PAC 密度 ~2.4 次/函数
+  - 唯一可行：**PAC-preserving data modification**（如 ICMP6_FILTER 那种写 32 字节但不破坏 PAC 签名 vtable 的方式）
+- 对我们 27.2：符号表里没有 set_process_dependent_keys_and_sync_context（可能是静态/未命名）→ 未确认同款派生
+- 结论：外部经验与我们的卡点一致——SPTM 时代 data-only 是现实方向；PAC 绕过需要真的找“krw→验签/控流”的缺口（即 CVE-2026-113926 那类）
+
+## 00:10 新思路：借内核的“已授权 RO 写”路径（来自 Terminus RemoteCall）
+- Terminus RemoteCall 的做法证明：krw 可以改内核栈上的局部变量（如把 tro 变量换成目标线程的 thread_ro）→ 让内核自己走已授权的 zalloc_ro 路径改 RO（把我们的 exception port 装进目标 thread_ro）
+- 这也解释了“不破 PAC 也能改线程状态”：回复走 thread_set_state（内核重新签 JOP hash），并可用 machine_flags bit0 (disable_user_jop) 走 no_ptrauth 提前返回
+- 对我们的启发：CVE-2026-113926 那类“krw→绕 PAC”可能不是破签名，而是**借内核自己的签名/授权路径**
+- 可考察的 RO 写：
+  - proc_csflags_update(p, flags) → zalloc_ro_update_field(ZONE_ID_PROC_RO, …, p_csflags)（kern_cs.c: cs_allow_invalid 路径会写 CS_DEBUGGED）
+  - zalloc_ro_mut 写 thread_ro（RemoteCall 用）
+- 下一步：找“用户可控参数 + 栈上可篡改的检查结果 + 随后 zalloc_ro_mut”的 syscall 路径
+
+## 00:16 排除：csops CS_OPS_SET_STATUS 不是签名绕过入口
+- csops 的 SET_STATUS 分支：先 mac_proc_check_set_cs_info（MACF），copyin flags 后**掩码只留**
+  CS_HARD/CS_EXEC_SET_HARD/CS_KILL/CS_EXEC_SET_KILL/CS_RESTRICT/CS_REQUIRE_LV/CS_ENFORCEMENT/CS_EXEC_SET_ENFORCEMENT
+  → 全是“收紧”位，无 CS_DEBUGGED / CS_PLATFORM_BINARY
+- 其它 CS_OPS_MARKINVALID/MARKHARD/MARKKILL/MARKRESTRICT 也是自缚
+- 结论：借栈篡改绕 csops 授权拿不到放宽位
+- proc_csflags_update 的“放宽写”只在内核自身路径：cs_allow_invalid（mac_proc_check_run_cs_invalid 后写 flags|CS_DEBUGGED）
+
+## 00:38 重大进展：krw sandbox escape 真机成功（iPhone14,4 / 27.2 24B119）
+- 接入 FilzaJailed27 的 terminus/krw/sandbox_token.m（iOS 27.0-27.2.1 适配）+ 自写 krw_ext_shim（KRWProcessLayout: allproc 0xfffffff00adb4640 unslid；proc+0x60 pid；proc+0x18 proc_ro；proc_ro+0x30 ucred；ucred+0x78 cr_label；label+0x10 sandbox）
+- main.m 加 --auto --sbx-escape：krw_init 成功后 krw_sandbox_issue_tokens(@[@"/"])
+- 真机结果（PASS）：
+  - [SBX] proc 0xffffffe3aa06ab40 pid 4508 (entry 7 of allproc)
+  - [SBX] proc_ro 0xffffffe2c5fd73d0 ucred 0xffffffe278255660 label 0xffffffe2c5f8dbc0 sandbox 0xffffffe2c5f81480 set 0xffffffe5782abc40
+  - extension 0xffffffe4943b5a80 bucket 0 length 88 → 清零 path 长度
+  - token issued for /；/private/var/mobile/Library readable 189 entries
+  - token 字符串：ce7c0d45c9078a39500b9fe82198b929809a723ebfd553ac323cb5ad8ee0e44c;00;00000000;00000000;0000000000000020;com.apple.app-sandbox.read-write;01;31000001;0000000000000002;02;/
+  - consume(/) = 2 errno=0; open(/var/mobile)=3 errno=0; open(/private/var/mobile/Library/Preferences)=3 errno=0
+- 结论：有 krw 即可从 app 沙盒拿到 /\"/\" 读写扩展；**不需要 SPTM bypass**（与 FilzaJailed27 描述一致）
+- 本版产物：/tmp/ave2sign/Terminus-signed.ipa（含 sandbox_token + krw_ext_shim；main.m --auto --sbx-escape）
+- 下一步：krw_apfs_take_ownership、krw_bundle_window；以及沙盒逃逸之后向 root / 持久化 / 代码执行推进
