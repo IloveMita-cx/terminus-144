@@ -18,6 +18,27 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
+      - name: Prepare vm_statistics64 override
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p override/mach
+          python3 - "$SDK/usr/include/mach/vm_statistics.h" override/mach/vm_statistics.h <<'PY'
+          import re
+          import sys
+          src, dst = sys.argv[1], sys.argv[2]
+          text = open(src, 'r', encoding='utf-8').read()
+          match = re.search(r'struct\s+vm_statistics64\s*\{', text)
+          if not match:
+              raise SystemExit('vm_statistics64 struct not found')
+          end = text.find('};', match.end())
+          if end < 0:
+              raise SystemExit('vm_statistics64 struct end not found')
+          text = text[:end] + '\tuint64_t __terminus_pad[21];\n' + text[end:]
+          open(dst, 'w', encoding='utf-8').write(text)
+          print('wrote', dst)
+          PY
+
       - name: Build (unsigned)
         env:
           IPHONEOS_DEPLOYMENT_TARGET: '16.0'
@@ -26,6 +47,8 @@ jobs:
           xcodebuild -project Terminus.xcodeproj -target Terminus -configuration Release \
             -sdk iphoneos -arch arm64 ONLY_ACTIVE_ARCH=NO \
             SYMROOT="$PWD/build" \
+            OTHER_CFLAGS="-I$PWD/override" \
+            CLANG_ENABLE_MODULES=NO \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             IPHONEOS_DEPLOYMENT_TARGET=16.0 \
             build
