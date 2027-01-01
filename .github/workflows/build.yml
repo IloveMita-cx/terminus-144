@@ -1,30 +1,45 @@
-﻿name: build-terminus
+name: build-terminus
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, cloud-build ]
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26-intel
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - name: Show Xcode
-        run: xcodebuild -version
+      - name: Show Xcode and SDK
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
 
       - name: Build (unsigned)
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: '16.0'
         run: |
+          set -euo pipefail
           xcodebuild -project Terminus.xcodeproj -target Terminus -configuration Release \
-            -sdk iphoneos -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+            -sdk iphoneos -arch arm64 ONLY_ACTIVE_ARCH=NO \
+            SYMROOT="$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            build
 
       - name: Package IPA
         run: |
+          set -euo pipefail
+          APP=$(find build -maxdepth 5 -type d -name Terminus.app | head -n 1)
+          echo "APP=$APP"
+          test -d "$APP"
+          rm -rf Payload Terminus.ipa
           mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/Terminus.app Payload/
-          zip -r Terminus.ipa Payload
+          cp -R "$APP" Payload/
+          zip -qry Terminus.ipa Payload
           ls -la Terminus.ipa
 
       - uses: actions/upload-artifact@v4
