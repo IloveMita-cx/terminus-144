@@ -31,13 +31,32 @@ jobs:
           match = re.search(r'struct\s+vm_statistics64\s*\{', text)
           if not match:
               raise SystemExit('vm_statistics64 struct not found')
-          end = text.find('};', match.end())
-          if end < 0:
+          depth = 1
+          insert_at = -1
+          for i in range(match.end(), len(text)):
+              if text[i] == '{':
+                  depth += 1
+              elif text[i] == '}':
+                  depth -= 1
+                  if depth == 0:
+                      insert_at = i
+                      break
+          if insert_at < 0:
               raise SystemExit('vm_statistics64 struct end not found')
-          text = text[:end] + '\tuint64_t __terminus_pad[21];\n' + text[end:]
+          text = text[:insert_at] + '\n\tuint64_t __terminus_pad[21];\n' + text[insert_at:]
           open(dst, 'w', encoding='utf-8').write(text)
           print('wrote', dst)
           PY
+          grep -n -A2 -B2 '__terminus_pad' override/mach/vm_statistics.h
+          cat > /tmp/vm_statistics_override_test.c <<'EOF'
+          #include <mach/vm_statistics.h>
+          #include <mach/host_info.h>
+          _Static_assert(sizeof(struct vm_statistics64) == 0x1a0, "vm_statistics64 size");
+          _Static_assert(HOST_VM_INFO64_COUNT == 0x68, "HOST_VM_INFO64_COUNT");
+          int main(void) { return 0; }
+          EOF
+          xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 -isysroot "$SDK" \
+            -I"$PWD/override" -fsyntax-only /tmp/vm_statistics_override_test.c
 
       - name: Build (unsigned)
         env:
